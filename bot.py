@@ -69,6 +69,8 @@ from media_processing import (
 from runtime_storage import atomic_write_text, load_json_object, migrate_legacy_runtime_files
 from vacancy_monitor import VacancyMonitor, load_vacancy_monitor_settings
 from local_memory import LocalMemory
+from video_download import COMMAND as VIDEO_DOWNLOAD_COMMAND
+from video_download import DOWNLOAD_TIMEOUT, MAX_VIDEO_BYTES, public_video_url
 from vacancy_parser import format_vacancy
 from search_status import SearchStatus, StatusMessages
 
@@ -3925,6 +3927,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         "/н напомни завтра вечером купить продукты.\n"
         "/reminders, /cancel ID, /snooze ID минуты — управление напоминаниями.\n"
         "/timezone Europe/Moscow — персональный часовой пояс.\n"
+        "??? <ссылка> — скачать видео с YouTube, TikTok или Instagram.\n"
         "/memory и /forget confirm — просмотр и удаление памяти.\n"
         "/vacancies status|check|show|on|off — мониторинг вакансий (владелец).\n"
         "/status — состояние бота и фоновых задач (только владелец).\n"
@@ -4669,6 +4672,60 @@ async def _drain_media_groups_for_chat(
             await _process_incoming_messages(messages, context)
 
 
+async def send_downloaded_video(message: Message, raw_url: str, bot_data: dict) -> None:
+    reply_to = message.reply_to_message
+    url = public_video_url(raw_url or (message_body(reply_to).strip() if reply_to else ""))
+    if url is None:
+        await reply_text_with_retry(
+            message, "Напиши ??? и одну ссылку на видео с YouTube, TikTok или Instagram."
+        )
+        return
+
+    lock = bot_data.setdefault("video_download_lock", asyncio.Lock())
+    if lock.locked():
+        await reply_text_with_retry(message, "Уже скачиваю другое видео. Попробуй чуть позже.")
+        return
+
+    endpoint = os.getenv("VIDEO_DOWNLOADER_URL", "http://127.0.0.1:8787").rstrip("/")
+    async with lock:
+        try:
+            with tempfile.TemporaryFile() as video:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(DOWNLOAD_TIMEOUT + 10, connect=3),
+                    trust_env=False,
+                ) as client, client.stream("POST", endpoint + "/download", content=url) as response:
+                    if response.status_code == 429:
+                        await reply_text_with_retry(message, "Загрузчик занят. Попробуй чуть позже.")
+                        return
+                    if response.status_code == 504:
+                        await reply_text_with_retry(message, "Видео не успело скачаться.")
+                        return
+                    if response.status_code == 422:
+                        await reply_text_with_retry(
+                            message, "Не удалось скачать видео. Возможно, оно недоступно или больше лимита."
+                        )
+                        return
+                    response.raise_for_status()
+                    if response.headers.get("Content-Type") != "video/mp4":
+                        raise ValueError("Unexpected downloader response")
+                    size = 0
+                    async for chunk in response.aiter_bytes():
+                        size += len(chunk)
+                        if size > MAX_VIDEO_BYTES:
+                            await reply_text_with_retry(message, "Видео слишком большое для отправки.")
+                            return
+                        video.write(chunk)
+                    if not size:
+                        raise ValueError("Empty downloader response")
+                video.seek(0)
+                await message.reply_video(video=video, filename="video.mp4", write_timeout=90)
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            await reply_text_with_retry(message, "Загрузчик видео сейчас недоступен.")
+        except (httpx.HTTPError, OSError, ValueError, BadRequest, NetworkError):
+            LOGGER.warning("Video download or delivery failed")
+            await reply_text_with_retry(message, "Не получилось скачать или отправить видео.")
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # Only a newly created message may start a reply. Edited messages and
     # reaction updates can point at an old effective_message and must stay silent.
@@ -4703,6 +4760,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             chat.id,
             sender_id,
             message.message_id,
+        )
+        return
+    download = VIDEO_DOWNLOAD_COMMAND.match(message_body(message)) if message.text else None
+    if download and message.from_user and not message.from_user.is_bot:
+        context.application.create_task(
+            send_downloaded_video(message, download.group(1).strip(), context.application.bot_data),
+            update=update,
+            name=f"video-download-{chat.id}-{message.message_id}",
         )
         return
     if message.media_group_id and telegram_attachment(message):

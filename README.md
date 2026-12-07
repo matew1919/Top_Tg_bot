@@ -290,3 +290,29 @@ python -m pytest -q
 ## Настройка логики
 
 Тексты системных инструкций меняются через `SYSTEM_PROMPT` и `ENGLISH_COACH_PROMPT`. Поэтому можно отдельно настроить общий режим и режим проверки английского.
+
+### Скачать видео в Telegram
+
+#### Инструкция для Codex на компьютере Литвина
+
+Обнови ветку `codex/group-context-optimization` и открой корень репозитория.
+На компьютере, где работает Питер, запусти Docker Desktop или Docker Engine,
+затем выполни:
+
+```bash
+docker compose -f compose.video-downloader.yml up -d --build
+docker compose -f compose.video-downloader.yml ps
+```
+
+Убедись, что сервис `video-downloader` показывает статус `healthy`, и
+перезапусти Питера обычным способом. Если контейнер не стартует, посмотри
+`docker compose -f compose.video-downloader.yml logs --tail=100 video-downloader`.
+
+Для проверки отправь в Telegram `??? https://www.youtube.com/watch?v=VIDEO_ID` с реальным ID видео,
+либо напиши `???` ответом на сообщение с одной ссылкой. Поддерживаются
+YouTube (в том числе Shorts), видео TikTok и публичные ролики Instagram.
+Питер отправляет MP4 размером до 49 МБ. Закрытые ролики и прямые эфиры не скачиваются.
+Для `???` в группе бот должен получать обычные сообщения, например если он администратор.
+
+Контейнер слушает только локальный порт 8787 на компьютере с ботом.
+При другом адресе задайте `VIDEO_DOWNLOADER_URL` в окружении бота.
