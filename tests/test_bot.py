@@ -173,7 +173,7 @@ class ToolSelectionTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(
                     ReplyService._tool_names_for_text(text),
-                    ("web_search", "create_reminder"),
+                    ("web_search", "create_reminder", "summarize_chat"),
                 )
 
 
@@ -214,11 +214,12 @@ class SilentErrorTests(unittest.IsolatedAsyncioTestCase):
 
 class IgnoredMessageTests(unittest.TestCase):
     def test_only_selected_words_and_laughter_prefix_are_filtered(self) -> None:
-        for text in ("ахахаха", "АХАХАХАХ!!!", "ну норм", "?? кайф", "ахахах", "кайф!", "?? это норм", "ну\nкайф", "Нифига", "НИФИГА!"):
+        for text in ("ахахаха", "АХАХАХАХ!!!", "?? кайф", "ахахах", "кайф!", "Нифига", "НИФИГА!"):
             with self.subTest(text=text):
                 self.assertTrue(contains_ignored_message(text))
         for text in (
             "спасибо", "ок", "круто", "нормально", "кайфовый", "норматив", "",
+            "ну норм", "?? это норм", "ну\nкайф",
             "это норм, спасибо", "норм, расскажи подробнее", "ахахахахнуда",
             "?? кайф расскажи подробнее", "кайф\nрасскажи\nподробнее",
             "Нифига, расскажи подробнее",
@@ -227,10 +228,10 @@ class IgnoredMessageTests(unittest.TestCase):
                 self.assertFalse(contains_ignored_message(text))
 
     def test_short_untagged_reply_filter_keeps_questions(self) -> None:
-        for text in ("согласен", "да точно", "ну да"):
+        for text in ("согласен", "ага"):
             with self.subTest(text=text):
                 self.assertTrue(ignore_short_untagged_reply(text))
-        for text in ("что", "как так", "а почему", "ну я согласен"):
+        for text in ("что", "как так", "а почему", "ну я согласен", "да точно", "ну да"):
             with self.subTest(text=text):
                 self.assertFalse(ignore_short_untagged_reply(text))
 
@@ -252,7 +253,7 @@ class JournalAccessTests(unittest.IsolatedAsyncioTestCase):
     async def test_group_chat_cannot_read_api_journal(self) -> None:
         replies: list[str] = []
 
-        async def reply_text(text: str) -> None:
+        async def reply_text(text: str, *, parse_mode=None) -> None:
             replies.append(text)
 
         update = SimpleNamespace(
@@ -334,6 +335,8 @@ class MultimodalReplyTests(unittest.IsolatedAsyncioTestCase):
     def _message(**overrides):
         defaults = {
             "message_id": 1,
+            "message_thread_id": None,
+            "date": datetime(2026, 12, 7, tzinfo=timezone.utc),
             "chat": SimpleNamespace(id=-100, type="group"),
             "from_user": SimpleNamespace(
                 id=7,
@@ -399,7 +402,7 @@ class MultimodalReplyTests(unittest.IsolatedAsyncioTestCase):
                 events = []
                 message = self._message(text="?? что нового?")
 
-                async def send(text):
+                async def send(text, *, parse_mode=None):
                     events.append(text)
                     return SimpleNamespace(chat=message.chat, message_id=123)
 
@@ -437,8 +440,8 @@ class MultimodalReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("?? что на фото?", call.args[3])
 
     async def test_ignored_phrases_override_reply_mention_and_media_triggers(self) -> None:
-        replied = self._message(from_user=SimpleNamespace(id=99, is_bot=True))
-        for text in ("ахахаха", "норм", "кайф", "@Peter ?? это норм", "да кайф", "Нифига"):
+        replied = self._message(from_user=SimpleNamespace(id=99, is_bot=True, full_name="Peter", username="Peter"))
+        for text in ("ахахаха", "норм", "кайф", "@Peter ?? норм", "Нифига"):
             with self.subTest(text=text):
                 message = self._message(text=text, reply_to_message=replied)
                 service, processor = await self._run(message)
@@ -466,13 +469,13 @@ class MultimodalReplyTests(unittest.IsolatedAsyncioTestCase):
         replied = self._message(
             from_user=SimpleNamespace(id=99, is_bot=True, full_name="Peter", username="Peter"),
         )
-        for text in ("согласен", "да точно"):
+        for text in ("согласен", "ага"):
             with self.subTest(text=text):
                 message = self._message(text=text, reply_to_message=replied)
                 service, _ = await self._run(message)
                 service.reply.assert_not_awaited()
 
-        for text in ("как так", "?? согласен", "@Peter согласен"):
+        for text in ("как так", "да точно", "?? согласен", "@Peter согласен"):
             with self.subTest(text=text):
                 message = self._message(text=text, reply_to_message=replied)
                 service, _ = await self._run(message)
