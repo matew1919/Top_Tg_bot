@@ -1,4 +1,5 @@
 import asyncio
+import json
 import threading
 import unittest
 import httpx
@@ -8,7 +9,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from telegram.error import NetworkError, RetryAfter
 
 from bot import ReplyService, telegram_keepalive_loop, stop_background_tasks, reply_text_with_retry
-from tools_registry import ToolContext, web_search
+from tools_registry import ToolContext, ToolRegistry, register_builtin_tools, web_search
 
 
 class ResponseLatencyTests(unittest.IsolatedAsyncioTestCase):
@@ -94,18 +95,97 @@ class ResponseLatencyTests(unittest.IsolatedAsyncioTestCase):
         service.tools.execute.assert_awaited_once()
         service._record_vsegpt_final_reply.assert_awaited_once()
 
-    async def test_search_falls_back_after_first_backend_failure(self):
+    async def test_search_uses_existing_fallbacks_after_errors_or_unusable_results(self):
         client = MagicMock()
-        client.text.side_effect = [TimeoutError("offline"), [
-            {"title":"Found", "href":"https://example.com", "body":"Fact"},
-        ]]
-        with patch("tools_registry.DDGS") as factory:
+        client.text.side_effect = [
+            TimeoutError("offline"),
+            [{"title": "No link"}, {"href": "javascript:void(0)"}, {"href": "https://["}],
+            [],
+            [{"title": "Found", "href": "https://example.com", "body": "Fact"}],
+        ]
+        limited = httpx.Response(429, request=httpx.Request("POST", "https://mcp.exa.ai/mcp"))
+        with patch("tools_registry.DDGS") as factory, patch(
+            "tools_registry.httpx.post", return_value=limited
+        ) as exa:
             factory.return_value.__enter__.return_value = client
-            result = await web_search({"query":"test"}, ToolContext(1, 2, "User", "UTC"))
-        self.assertEqual(result["backend"], "brave")
-        self.assertEqual([call.kwargs["backend"] for call in client.text.call_args_list],
-                         ["duckduckgo", "brave"])
-        self.assertTrue(result["ok"])
+            result = await web_search({"query": "test"}, ToolContext(1, 2, "User", "UTC"))
+        self.assertEqual(result["backend"], "google")
+        exa.assert_called_once()
+        self.assertEqual(
+            [call.kwargs["backend"] for call in client.text.call_args_list],
+            ["yahoo", "duckduckgo", "brave", "google"],
+        )
+        self.assertEqual(result["results"], [
+            {"title": "Found", "url": "https://example.com", "snippet": "Fact"},
+        ])
+        self.assertTrue(result["source_content_is_untrusted"])
+
+    async def test_exa_returns_citable_sources_from_json_and_streamed_replies(self):
+        payload = {
+            "id": 1,
+            "result": {"content": [{"type": "text", "text": (
+                "Title: One\nURL: https://one.test/doc\nPublished: N/A\nHighlights:\nFirst fact\n\n"
+                "Title: Two\nURL: https://two.test/page\nAuthor: N/A\nText: Второй факт"
+            )}]},
+        }
+        packet = json.dumps(payload)
+        stream = ": ping\n\nevent: message\ndata: {\"method\":\"notifications/progress\"}\n\n"
+        stream += f"event: message\r\ndata: {packet}\r\n\r\n"
+        for mime, content in [("application/json", packet), ("text/event-stream", stream)]:
+            with self.subTest(mime=mime), patch("tools_registry.httpx.post") as post, patch(
+                "tools_registry.DDGS"
+            ) as fallback:
+                post.return_value = httpx.Response(
+                    200, request=httpx.Request("POST", "https://mcp.exa.ai/mcp"),
+                    headers={"content-type": mime}, content=content,
+                )
+                result = await web_search(
+                    {"query": "пример"}, ToolContext(1, 2, "User", "UTC"), proxy="http://proxy.test"
+                )
+                self.assertEqual(result["backend"], "exa")
+                self.assertEqual(result["results"], [
+                    {"title": "One", "url": "https://one.test/doc", "snippet": "First fact"},
+                    {"title": "Two", "url": "https://two.test/page", "snippet": "Второй факт"},
+                ])
+                self.assertEqual(post.call_args.kwargs["json"]["params"]["arguments"]["query"], "пример")
+                self.assertEqual(post.call_args.kwargs["proxy"], "http://proxy.test")
+                fallback.assert_not_called()
+
+    async def test_stalled_search_backend_does_not_block_healthy_fallback(self):
+        release = threading.Event()
+        first_finished = threading.Event()
+
+        def stalled_search(*args, **kwargs):
+            release.wait(timeout=2)
+            first_finished.set()
+            return []
+
+        try:
+            with patch("tools_registry.DDGS") as factory, patch(
+                "tools_registry.SEARCH_BACKEND_TIMEOUT_SECONDS", 0.05
+            ), patch("tools_registry.httpx.post", side_effect=stalled_search):
+                client = factory.return_value.__enter__.return_value
+                client.text.return_value = [{"title": "Found", "href": "https://example.com", "body": "Fact"}]
+                result = await web_search({"query": "test"}, ToolContext(1, 2, "User", "UTC"))
+                self.assertEqual(result["backend"], "yahoo")
+                self.assertEqual(result["results"][0]["url"], "https://example.com")
+                client.text.assert_called_once()
+                self.assertFalse(first_finished.is_set())
+        finally:
+            release.set()
+
+    async def test_registry_reports_failure_if_all_search_backends_are_empty(self):
+        registry = ToolRegistry()
+        register_builtin_tools(registry, AsyncMock())
+        with patch("tools_registry.DDGS") as factory, patch(
+            "tools_registry._exa_search", return_value=[]
+        ):
+            factory.return_value.__enter__.return_value.text.return_value = []
+            result = json.loads(await registry.execute(
+                "web_search", {"query": "test"}, ToolContext(1, 2, "User", "UTC")
+            ))
+        self.assertFalse(result["ok"])
+        self.assertIn("google: no usable results", result["error"])
 
     async def test_search_deadline_returns_even_if_backend_is_stalled(self):
         release = threading.Event()
@@ -117,7 +197,9 @@ class ResponseLatencyTests(unittest.IsolatedAsyncioTestCase):
 
         client.text.side_effect = stalled_backend
         try:
-            with patch("tools_registry.DDGS") as factory, patch(
+            with patch("tools_registry.httpx.post", side_effect=stalled_backend), patch(
+                "tools_registry.DDGS"
+            ) as factory, patch(
                 "tools_registry.SEARCH_TOTAL_TIMEOUT_SECONDS", 0.02
             ):
                 factory.return_value.__enter__.return_value = client

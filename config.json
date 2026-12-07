@@ -8,7 +8,7 @@
   "gigachat_max_retries": 3,
   "vsegpt_model": "google/gemini-3.1-flash-lite",
   "vsegpt_base_url": "https://api.vsegpt.ru/v1",
-  "vsegpt_max_tokens": 200,
+  "vsegpt_max_tokens": 2512,
   "vsegpt_vision_model": "vis-google/gemini-3-flash-pre",
   "vsegpt_multimodal_model": "google/gemini-3.1-flash-lite",
   "vsegpt_transcription_model": "stt-openai/gpt-4o-mini-transcribe",

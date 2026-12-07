@@ -28,6 +28,7 @@ import threading
 import time
 from collections import defaultdict, deque
 from base64 import b64encode
+from html import unescape
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone as dt_timezone
 from pathlib import Path
@@ -53,6 +54,7 @@ from telegram.ext import (
     filters,
 )
 
+import period_summary
 from tools_registry import ToolContext, ToolRegistry, register_builtin_tools
 from media_processing import (
     MediaProcessingError,
@@ -104,7 +106,8 @@ DIALOGUE_SYSTEM_PROMPT = """Правила диалога:
 - В группе различай участников по подписи «Пишет …» и не смешивай их факты.
 - На реакцию и простой вопрос отвечай одной короткой фразой; второе предложение добавляй только ради нового необходимого факта.
 - Каждый тезис высказывай ровно один раз: не пересказывай тот же смысл другими словами и не дублируй ответ или вывод внутри одного сообщения.
-- Пиши сразу по сути, без вступления, заключения, лишнего совета и вопроса вслед пользователю."""
+- Пиши сразу по сути, без вступления, заключения, лишнего совета и вопроса вслед пользователю.
+- На реакцию и простой вопрос отвечай одной короткой фразой; второе предложение добавляй только ради нового необходимого факта."""
 TOOL_SYSTEM_PROMPT = """Правила инструментов:
 - Используй web_search только если пользователь явно попросил поиск, сведения могли измениться со временем или ты действительно не узнаёшь название, человека либо событие.
 - На определения, историю, смысл игр и фильмов, известные устойчивые факты, общие советы, мнения, приветствия и шутки отвечай из своих знаний. Не ищи просто для проверки уже известного ответа; само слово «почему» или вопрос о факте — не повод искать.
@@ -119,7 +122,6 @@ TOOL_STATUS_PREFIX_RE = re.compile(
     r"(?:гляну|проверю|посмотрю|поищу)[^.!?\n]*(?:[.!?…]+\s*|\n+)",
     re.IGNORECASE,
 )
-
 
 def strip_tool_status_prefix(text: str) -> str:
     """Keep a progress status separate from the final model answer."""
@@ -519,18 +521,18 @@ def ignore_short_untagged_reply(text: str) -> bool:
     """Ignore tiny replies to the bot unless they contain a question word."""
 
     normalized = " ".join(text.lower().split())
-    if not normalized or normalized.count(" ") >= 2:
+    if not normalized or normalized.count(" ") >= 1:
         return False
     words = set(re.findall(r"[0-9a-zа-яё]+", normalized))
     return words.isdisjoint(SHORT_REPLY_QUESTION_WORDS)
 
 
 def contains_ignored_message(text: str) -> bool:
-    """Ignore selected reactions only when there are fewer than two word gaps."""
+    """Ignore selected reactions only when there are fewer than one word gap."""
 
     text = re.sub(r"^(?:\s*\?\?)+\s*", "", text)
     normalized = " ".join(text.lower().split())
-    return normalized.count(" ") < 2 and any(
+    return normalized.count(" ") < 1 and any(
         pattern.search(normalized) for pattern in IGNORED_MESSAGE_PATTERNS
     )
 
@@ -740,10 +742,46 @@ def telegram_send_definitely_not_submitted(error: BaseException) -> bool:
     return False
 
 
-async def reply_text_with_retry(message: Message, text: str) -> Message:
-    return await telegram_request_with_retry(
-        lambda: message.reply_text(text),
-        "reply",
+async def reply_text_with_retry(
+    message: Message,
+    text: str,
+    parse_mode: str | None = None,
+) -> Message:
+    try:
+        sent = await telegram_request_with_retry(
+            lambda: message.reply_text(text, parse_mode=parse_mode), "reply")
+    except BadRequest as error:
+        if parse_mode != "HTML" or "parse entities" not in str(error).lower():
+            raise
+        plain = unescape(re.sub(r"</?(?:b|i|code)>", "", text))
+        sent = await telegram_request_with_retry(
+            lambda: message.reply_text(plain), "reply without formatting")
+
+    if isinstance(sent, Message):
+        await archive_for_summary(sent)
+    return sent
+
+async def archive_for_summary(message):
+    try:
+        await asyncio.to_thread(period_summary.archive, message)
+    except Exception:
+        LOGGER.exception("Summary archive write failed")
+
+
+async def collect_summary_message(update, context):
+    if update.message:
+        await archive_for_summary(update.message)
+
+
+async def period_summary_command(update, context):
+    m = update.message
+    service = context.application.bot_data["reply_service"]
+    uid = m.from_user.id if m.from_user else 0
+    scope = ToolContext(m.chat_id, uid, "", service.memory.user_timezone(uid, service.settings.timezone),
+                        m.message_thread_id or 0, m.message_id, int(m.date.timestamp()))
+    result = await service._summary_tool({"since": " ".join(context.args)}, scope)
+    await reply_text_with_retry(
+        m, result["text"], parse_mode="HTML"
     )
 
 
@@ -1870,6 +1908,12 @@ class ReplyService:
             if settings.ai_provider == "vsegpt" and settings.vsegpt_api_key
             else None
         )
+        deepseek_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        self.deepseek_client = (
+            OpenAI(api_key=deepseek_key, base_url="https://api.deepseek.com",
+                   timeout=settings.gigachat_timeout, max_retries=0)
+            if deepseek_key and settings.vsegpt_model == "deepseek-flash" else None
+        )
         self.history_store = ContextHistoryStore(settings.context_history_file)
         self.history, self.compacted_history = self.history_store.load()
         self.memory = MemoryStore(settings.memory_file)
@@ -1881,6 +1925,8 @@ class ReplyService:
             settings.api_journal_include_content,
         )
         self.tools = ToolRegistry()
+        self.tools.register("summarize_chat", "По просьбе подвести итоги переписки за период вычисли начало по времени отправителя и вызови этот инструмент.",
+                            {"type":"object","properties":{"since":{"type":"string","description":"YYYY-MM-DD HH:MM в часовом поясе отправителя"}},"required":["since"]}, self._summary_tool)
         self._vsegpt_request_lock = asyncio.Lock()
         self._vsegpt_last_request_at = 0.0
         self.last_successful_api_at: datetime | None = None
@@ -1897,7 +1943,7 @@ class ReplyService:
         semantic_memory = getattr(self, "semantic_memory", None)
         if semantic_memory is not None:
             await semantic_memory.close()
-        for client in (self.vsegpt_client, self.gigachat_client):
+        for client in (self.vsegpt_client, self.gigachat_client, getattr(self, "deepseek_client", None)):
             close = getattr(client, "close", None)
             if callable(close):
                 await asyncio.to_thread(close)
@@ -1906,6 +1952,7 @@ class ReplyService:
         self.history_store.save(self.history, self.compacted_history)
 
     def forget_user_data(self, user_id: int, private_chat_id: int) -> None:
+        period_summary.forget(user_id)
         self.memory.forget_user(user_id, private_chat_id)
         for key, messages in list(self.history.items()):
             if key[0] == private_chat_id:
@@ -2028,6 +2075,14 @@ class ReplyService:
         """Call VseGPT with bounded retries for network and server failures."""
 
         loop = asyncio.get_running_loop()
+        client = self.vsegpt_client
+        provider = "vsegpt"
+        if kwargs.get("model") == "deepseek-flash":
+            client = getattr(self, "deepseek_client", None)
+            if client is None:
+                raise RuntimeError("DEEPSEEK_API_KEY is missing")
+            provider = "deepseek"
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
         request_metrics = metrics if metrics is not None else {}
         request_metrics.setdefault("started_at", loop.time())
         request_metrics.setdefault("api_calls", 0)
@@ -2036,13 +2091,13 @@ class ReplyService:
             try:
                 request_metrics["api_calls"] = int(request_metrics["api_calls"]) + 1
                 response = await self._run_vsegpt_api_call(
-                    self.vsegpt_client.chat.completions.create,
+                    client.chat.completions.create,
                     **kwargs,
                 )
                 if record_journal:
                     await asyncio.to_thread(
                         self.journal.record,
-                        provider="vsegpt",
+                        provider=provider,
                         model=str(kwargs.get("model", "")),
                         kind=kind,
                         chat_id=chat_id,
@@ -2099,6 +2154,84 @@ class ReplyService:
             reminder_text,
         )
 
+    async def _summary_tool(self, arguments, context):
+        async def prepare_media(payload):
+            notes, images = [], []
+            data = dict(payload)
+            data.pop('_reply_to_mid', None)
+            # Static and video stickers can reuse the image/video pipeline.
+            sticker = data.get('sticker')
+            if sticker:
+                if sticker.get('emoji'):
+                    notes.append('Эмодзи стикера: ' + sticker['emoji'])
+                if sticker.get('is_animated'):
+                    notes.append('Анимированный TGS-стикер: содержимое недоступно.')
+                else:
+                    video = bool(sticker.get('is_video'))
+                    data['document'] = {
+                        'file_id': sticker['file_id'],
+                        'file_unique_id': sticker['file_unique_id'],
+                        'file_size': sticker.get('file_size'),
+                        'file_name': 'sticker.webm' if video else 'sticker.webp',
+                        'mime_type': 'video/webm' if video else 'image/webp',
+                    }
+                    data.pop('sticker', None)
+            try:
+                message = Message.de_json(data, self.summary_bot)
+                attachment = telegram_attachment(message)
+                # Fresh per-source limits so one media file cannot consume the
+                # remaining allowance of an entire hour of conversation.
+                async def collect(prepared):
+                    notes.extend(prepared.notes)
+                    for image in prepared.images:
+                        url = f'data:{image.mime_type};base64,' + b64encode(image.data).decode('ascii')
+                        images.append((image.label, {'type': 'image_url', 'image_url': {'url': url}}))
+
+                if attachment:
+                    prepared = PreparedMedia()
+                    await self.summary_processor.prepare_telegram_message(
+                        message, self.summary_bot, message.chat_id,
+                        source_label=attachment.label, prepared=prepared)
+                    await collect(prepared)
+                    if not prepared.images and not prepared.notes:
+                        notes.append('Вложение не удалось распознать.')
+                elif message.document:
+                    notes.append(f'Документ: {message.document.file_name}; '
+                                 f'тип: {message.document.mime_type}; содержимое не извлечено.')
+                for url in message_video_urls(message, limit=20):
+                    prepared = PreparedMedia()
+                    await self.summary_processor.prepare_video_url(
+                        url, message.chat_id, source_label=f'Видео: {url}', prepared=prepared)
+                    await collect(prepared)
+                if message.poll:
+                    notes.append('Опрос: ' + message.poll.question + '; варианты: '
+                                 + '; '.join(option.text for option in message.poll.options))
+                if getattr(message, 'dice', None):
+                    notes.append(f'Игровой результат: {message.dice.emoji} {message.dice.value}')
+            except Exception:
+                LOGGER.exception('Summary media processing failed')
+                notes.append('Не удалось полностью обработать медиа.')
+            return notes, images
+
+        async def complete(content):
+            response = await self._vsegpt_chat(
+                model=period_summary.MODEL, max_tokens=1200,
+                messages=[{'role': 'system', 'content': period_summary.INSTRUCTION},
+                          {'role': 'user', 'content': content}],
+                kind='summary', chat_id=context.chat_id,
+                record_journal=False)
+            answer = (response.choices[0].message.content or '').strip()
+            if not answer:
+                raise ValueError('Empty Luna summary')
+            return answer
+        try:
+            text = await period_summary.summarize(
+                str(arguments.get('since') or ''), context, complete, prepare_media)
+        except Exception:
+            LOGGER.exception('Summary failed')
+            text = 'Не удалось получить сводку от Luna.'
+        return {'text': text}
+
     async def _create_reminder_tool(
         self,
         arguments: dict[str, object],
@@ -2132,7 +2265,7 @@ class ReplyService:
     def _tool_names_for_text(_text: str) -> tuple[str, ...]:
         """Let the model select tools without requiring trigger words."""
 
-        return ("web_search", "create_reminder")
+        return ("web_search", "create_reminder", "summarize_chat")
 
     async def _record_vsegpt_final_reply(
         self,
@@ -2255,6 +2388,10 @@ class ReplyService:
                     return answer
                 return ""
 
+            for call in tool_calls:
+                if call.function.name == "summarize_chat" and "summarize_chat" in tool_names:
+                    result = await self.tools.execute(call.function.name, call.function.arguments, context)
+                    return json.loads(result).get("text") or "Не удалось определить период сводки."
             serialized_calls: list[dict[str, object]] = []
             for call in tool_calls:
                 if call.function.name not in used_tools:
@@ -2815,13 +2952,14 @@ class ReplyService:
         tool_status_callback: Callable[[str], Awaitable[None]] | None = None,
         images: list[ImageInput] | None = None,
         allow_tools: bool = True,
+        summary_scope: tuple[int,int,int] = (0,0,0),
     ) -> str:
         if self.settings.ai_provider == "gigachat" and not self.gigachat_client:
             return (
                 "Я получил сообщение. Чтобы я формировал содержательные ответы, "
                 "добавьте GIGACHAT_CREDENTIALS в .env."
             )
-        if self.settings.ai_provider == "vsegpt" and not self.vsegpt_client:
+        if self.settings.ai_provider == "vsegpt" and not (self.vsegpt_client or getattr(self, "deepseek_client", None)):
             return (
                 "Я получил сообщение. Чтобы я формировал содержательные ответы, "
                 "добавьте VSEGPT_API_KEY в .env."
@@ -2886,7 +3024,7 @@ class ReplyService:
                     tool_names = (
                         self._tool_names_for_text(text)
                         if allow_tools
-                        else ("web_search",)
+                        else ("web_search","summarize_chat")
                     )
                 if tool_names:
                     answer = await self._vsegpt_reply_with_tools(
@@ -2895,6 +3033,7 @@ class ReplyService:
                             chat_id=chat_id,
                             user_id=user_id,
                             user_name=speaker_name,
+                            topic=summary_scope[0], mid=summary_scope[1], until=summary_scope[2],
                             timezone=self.memory.user_timezone(
                                 user_id, self.settings.timezone
                             ),
@@ -2988,7 +3127,7 @@ class ReplyService:
 
         fallback = parse_reminder(command_text, now)
         client_available = (
-            self.settings.ai_provider == "vsegpt" and self.vsegpt_client
+            self.settings.ai_provider == "vsegpt" and (self.vsegpt_client or getattr(self, "deepseek_client", None))
         ) or (self.settings.ai_provider == "gigachat" and self.gigachat_client)
         if not client_available:
             return fallback
@@ -3039,7 +3178,7 @@ class ReplyService:
 
         if self.settings.ai_provider == "gigachat" and not self.gigachat_client:
             return None
-        if self.settings.ai_provider == "vsegpt" and not self.vsegpt_client:
+        if self.settings.ai_provider == "vsegpt" and not (self.vsegpt_client or getattr(self, "deepseek_client", None)):
             return None
         try:
             request = [
@@ -3564,13 +3703,15 @@ async def reminder_loop(application: Application) -> None:
                         )
                         generated = generated or f"Напоминание: {original_text}"
                         store.set_delivery_text(reminder_id, generated)
-                    await telegram_request_with_retry(
+                    sent = await telegram_request_with_retry(
                         lambda: application.bot.send_message(
                             chat_id=int(reminder["chat_id"]),
                             text=generated,
                         ),
                         "reminder delivery",
                     )
+                    if isinstance(sent, Message):
+                        await archive_for_summary(sent)
                     store.remove(reminder_id)
                     LOGGER.info("Reminder delivered: %s", reminder_id)
                 except Exception as error:
@@ -3596,7 +3737,7 @@ async def send_vacancy_message(
     chat_id: int,
     text: str,
 ) -> None:
-    await telegram_request_with_retry(
+    sent = await telegram_request_with_retry(
         lambda: application.bot.send_message(
             chat_id=chat_id,
             text=text,
@@ -3604,6 +3745,8 @@ async def send_vacancy_message(
         ),
         "vacancy notification",
     )
+    if isinstance(sent, Message):
+        await archive_for_summary(sent)
 
 
 async def vacancy_loop(application: Application) -> None:
@@ -3694,7 +3837,18 @@ async def telegram_keepalive_loop(application: Application) -> None:
         await asyncio.sleep(delay)
 
 
+async def summary_cleanup_loop(application: Application) -> None:
+    while True:
+        await asyncio.to_thread(period_summary.cleanup)
+        await asyncio.sleep(60)
+
+
 async def start_background_tasks(application: Application) -> None:
+    await asyncio.to_thread(period_summary.cleanup)
+    application.bot_data["summary_cleanup_task"] = asyncio.create_task(
+        supervise_background_task(application, "summary-cleanup", summary_cleanup_loop),
+        name="summary-cleanup-supervisor",
+    )
     application.bot_data["status_cleanup_task"] = asyncio.create_task(
         application.bot_data["tool_status_manager"].run(),
         name="tool-status-cleanup",
@@ -3727,7 +3881,7 @@ async def start_background_tasks(application: Application) -> None:
 
 
 async def stop_background_tasks(application: Application) -> None:
-    for task_name in ("status_cleanup_task", "telegram_keepalive_task", "reminder_task", "vacancy_task"):
+    for task_name in ("summary_cleanup_task", "status_cleanup_task", "telegram_keepalive_task", "reminder_task", "vacancy_task"):
         task = application.bot_data.get(task_name)
         if not isinstance(task, asyncio.Task):
             continue
@@ -4218,7 +4372,6 @@ def _reply_context(message: Message, limit: int) -> dict[str, str] | None:
         "text_or_caption": _bounded_context(message_body(replied), limit) or "[без текста]",
     }
 
-
 async def _prepare_incoming_media(
     messages: list[Message],
     message: Message,
@@ -4449,6 +4602,7 @@ async def _process_incoming_messages(
                     tool_status_callback=status.show if status else None,
                     images=prepared.images,
                     allow_tools=prepared.allow_tools,
+                    summary_scope=(message.message_thread_id or 0,message.message_id,int(message.date.timestamp())),
                 ),
             ),
         )
@@ -4457,7 +4611,13 @@ async def _process_incoming_messages(
         if status is not None:
             await status.finish()
     delivery_started_at = asyncio.get_running_loop().time()
-    await reply_text_with_retry(message, answer)
+    await reply_text_with_retry(
+        message,
+        answer,
+        parse_mode="HTML"
+        if re.search(r"<(?:b|i|code)>", answer)
+        else None,
+    )
     LOGGER.info(
         "Reply delivery completed: chat=%s duration_ms=%s",
         chat.id,
@@ -4639,6 +4799,8 @@ def build_application(settings: Settings) -> Application:
         Path(__file__).resolve().parent,
     )
     application.bot_data["media_processor"] = MediaProcessor(reply_service)
+    reply_service.summary_bot = application.bot
+    reply_service.summary_processor = application.bot_data["media_processor"]
     application.bot_data["media_groups"] = {}
     application.bot_data["media_group_tasks"] = {}
     application.bot_data["chat_turn_locks"] = {}
@@ -4652,6 +4814,8 @@ def build_application(settings: Settings) -> Application:
     application.bot_data["recent_message_ids"] = RecentMessageIds()
     application.bot_data["recent_message_fingerprints"] = RecentMessageFingerprints()
     application.bot_data["started_at"] = datetime.now(dt_timezone.utc)
+    application.add_handler(MessageHandler(filters.ALL, collect_summary_message), group=-1)
+    application.add_handler(CommandHandler("summary", period_summary_command))
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("status", status_command))
